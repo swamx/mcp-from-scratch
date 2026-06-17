@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+audit.jsonl
+cache/*.txt
+command_injection_marker.txt
+escaped_outside_cache.txt
