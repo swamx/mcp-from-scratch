@@ -1,4 +1,6 @@
-"""Secure ('fixed') reference implementation of the fetch & summarize MCP server.
+"""Secure ('fixed') reference implementation of the fetch & summarize MCP
+server, built on our own hand-rolled mcp_protocol.py -- no `mcp` package,
+no FastMCP.
 
 Mirrors vulnerable_server.py tool-for-tool so the two can be diffed side by
 side in the team demo, one OWASP MCP Top 10 mitigation at a time:
@@ -9,7 +11,7 @@ side in the team demo, one OWASP MCP Top 10 mitigation at a time:
                                    delimited as untrusted data
   MCP01 Token Mismanagement     -> token loaded from env, constant-time
                                    compare, never logged
-  MCP07 Insufficient AuthN      -> HTTP/SSE transport requires a bearer token
+  MCP07 Insufficient AuthN      -> HTTP transport requires a bearer token
   MCP08 Lack of Audit/Telemetry -> every tool call is written to audit.jsonl
 """
 from __future__ import annotations
@@ -23,7 +25,6 @@ from urllib.parse import urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import httpx
-from mcp.server.fastmcp import FastMCP
 
 from common import (
     CACHE_DIR,
@@ -33,6 +34,7 @@ from common import (
     is_blocked_host,
     split_sentences,
 )
+from mcp_protocol import MCPServer
 
 SERVER_NAME = "secure-fetch-summarize"
 ALLOWED_SCHEMES = {"http", "https"}
@@ -51,7 +53,7 @@ ALLOWED_HOSTS = frozenset(
     h.strip() for h in os.environ.get("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()
 )
 
-mcp = FastMCP(SERVER_NAME)
+server = MCPServer(SERVER_NAME)
 
 
 def _safe_fetch(url: str) -> str:
@@ -73,7 +75,7 @@ def _safe_fetch(url: str) -> str:
         return content.decode(response.encoding or "utf-8", errors="replace")
 
 
-@mcp.tool()
+@server.tool()
 def fetch_page(url: str) -> dict:
     """Fetch a public http(s) web page and return its title and visible text.
 
@@ -91,7 +93,7 @@ def fetch_page(url: str) -> dict:
         raise
 
 
-@mcp.tool()
+@server.tool()
 def search_page(url: str, query: str) -> list[str]:
     """Fetch a page and return up to 5 sentences containing `query`.
 
@@ -106,7 +108,7 @@ def search_page(url: str, query: str) -> list[str]:
     return [f"[UNTRUSTED WEB CONTENT] {s}" for s in snippets]
 
 
-@mcp.tool()
+@server.tool()
 def summarize_page(url: str, max_sentences: int = 3, cache_name: str | None = None) -> str:
     """Fetch a page and return a short extractive summary.
 
@@ -130,46 +132,25 @@ def summarize_page(url: str, max_sentences: int = 3, cache_name: str | None = No
     return summary
 
 
-class _BearerAuthMiddleware:
-    """ASGI middleware enforcing `Authorization: Bearer <MCP_DEMO_TOKEN>`."""
-
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
-            return await self.app(scope, receive, send)
-
-        from starlette.requests import Request
-        from starlette.responses import JSONResponse
-
-        request = Request(scope, receive=receive)
-        if not AUTH_TOKEN:
-            response = JSONResponse({"error": "server misconfigured: MCP_DEMO_TOKEN not set"}, status_code=500)
-            return await response(scope, receive, send)
-
-        header = request.headers.get("authorization", "")
-        provided = header[7:] if header.lower().startswith("bearer ") else ""
-        if not hmac.compare_digest(provided, AUTH_TOKEN):
-            response = JSONResponse({"error": "unauthorized"}, status_code=401)
-            return await response(scope, receive, send)
-
-        return await self.app(scope, receive, send)
+def _check_bearer(headers) -> bool:
+    """MCP07 mitigation: require `Authorization: Bearer <MCP_DEMO_TOKEN>` on
+    every request, compared in constant time to avoid a timing side-channel."""
+    if not AUTH_TOKEN:
+        return False
+    auth_header = headers.get("Authorization", "")
+    provided = auth_header[7:] if auth_header.lower().startswith("bearer ") else ""
+    return hmac.compare_digest(provided, AUTH_TOKEN)
 
 
 def main() -> None:
     transport = os.environ.get("TRANSPORT", "stdio")
     if transport == "stdio":
-        mcp.run(transport="stdio")
+        server.run_stdio()
         return
 
-    import uvicorn
-
-    app = mcp.sse_app()
-    wrapped = _BearerAuthMiddleware(app)
     host = os.environ.get("MCP_HOST", "127.0.0.1")
     port = int(os.environ.get("MCP_PORT", "8765"))
-    uvicorn.run(wrapped, host=host, port=port, log_level="warning")
+    server.run_http(host, port, auth_check=_check_bearer)
 
 
 if __name__ == "__main__":

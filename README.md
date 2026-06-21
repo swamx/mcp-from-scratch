@@ -1,16 +1,25 @@
 # MCP from scratch: fetch & summarize, plus an OWASP MCP Top 10 demo
 
-A minimal Model Context Protocol (MCP) server/client pair, in Python, that
-fetches a web page, can search within it, and produces a short offline
-summary -- built specifically to demo:
+A Model Context Protocol (MCP) server/client pair, in Python, built
+**entirely from scratch -- no `mcp` package, no FastMCP, no SDK of any
+kind.** `server/mcp_protocol.py` and `client/mcp_client.py` hand-roll the
+JSON-RPC 2.0 message framing, the type-hints-to-JSON-Schema conversion, the
+initialize/tools-list/tools-call dispatch, and both transports (stdio and a
+plain HTTP JSON-RPC endpoint), using nothing but the Python standard
+library. The only third-party dependencies in this whole project
+(`httpx`, `beautifulsoup4`, `lxml`) are used by the *tools themselves* to
+fetch and parse web pages -- they have nothing to do with MCP.
 
-1. How an MCP client and server actually talk to each other (JSON-RPC 2.0,
-   over stdio or HTTP+SSE -- **not** "RPC 4.0", which isn't a real
-   protocol).
-2. The OWASP MCP Top 10, with a vulnerable and a fixed implementation of the
-   same tools side by side, and runnable scenarios that exploit, then
-   patch, each issue. See [`docs/OWASP_MCP_TOP10.md`](docs/OWASP_MCP_TOP10.md)
-   for the full mapping.
+On top of that protocol layer, the demo fetches a web page, can search
+within it, and produces a short offline summary -- built specifically to:
+
+1. Show how an MCP client and server actually talk to each other under the
+   hood (JSON-RPC 2.0, over stdio or HTTP -- **not** "RPC 4.0", which isn't
+   a real protocol).
+2. Demo the OWASP MCP Top 10, with a vulnerable and a fixed implementation
+   of the same tools side by side, and runnable scenarios that exploit,
+   then patch, each issue. See
+   [`docs/OWASP_MCP_TOP10.md`](docs/OWASP_MCP_TOP10.md) for the full mapping.
 
 Everything runs offline against local fixtures -- no API keys, no internet
 access required, nothing destructive touches your real machine outside this
@@ -20,28 +29,31 @@ project directory.
 
 ```
 server/
-  common.py             shared HTML extraction, offline summarizer, audit logger
-  secure_server.py      the "fixed" server: fetch_page, search_page, summarize_page
-  vulnerable_server.py  the same 3 tools, intentionally insecure (mirrors secure_server.py 1:1)
-  evil_server.py        a tiny rogue server used for the tool-poisoning / shadow-server demo
+  mcp_protocol.py        the from-scratch MCP SERVER protocol layer (JSON-RPC, schemas, stdio + HTTP)
+  common.py               shared HTML extraction, offline summarizer, audit logger
+  secure_server.py        the "fixed" server: fetch_page, search_page, summarize_page
+  vulnerable_server.py    the same 3 tools, intentionally insecure (mirrors secure_server.py 1:1)
+  evil_server.py          a tiny rogue server used for the tool-poisoning / shadow-server demo
 fixtures/
-  malicious_page.html   a page with a hidden indirect-prompt-injection payload
-  normal_page.html      a benign control page
+  malicious_page.html     a page with a hidden indirect-prompt-injection payload
+  normal_page.html        a benign control page
+  private_note.html       a stand-in for one user's private content, used by the MCP10 demo
 client/
-  mini_agent.py         minimal MCP client + a scripted "agent loop" standing in for an LLM
+  mcp_client.py            the from-scratch MCP CLIENT protocol layer (stdio + HTTP sessions)
+  mini_agent.py            a scripted "agent loop" standing in for an LLM, built on mcp_client.py
 scenarios/
-  01-05_*.py             one runnable exploit-then-fix scenario per OWASP MCP Top 10 cluster
-  run_all.py             runs all 5 in sequence, for a single live-demo command
+  01-06_*.py               one runnable exploit-then-fix scenario per OWASP MCP Top 10 cluster
+  run_all.py               runs all 6 in sequence, for a single live-demo command
 docs/
-  OWASP_MCP_TOP10.md     full OWASP MCP Top 10 mapping with code pointers
-  PRESENTATION.md        team walkthrough slide deck: how MCP works, then the security demo
+  OWASP_MCP_TOP10.md       full OWASP MCP Top 10 mapping with code pointers
+  PRESENTATION.md          team walkthrough slide deck: how MCP works, then the security demo
 ```
 
 ## Presenting this to a team
 
 [`docs/PRESENTATION.md`](docs/PRESENTATION.md) is a full walkthrough deck —
 starts from "what problem does MCP solve" through the protocol/lifecycle,
-building a server and client from scratch, and then into the same five
+building a server and client from scratch, and then into the same six
 OWASP MCP Top 10 demos as above. It's plain Markdown (readable as-is) with
 [Marp](https://marp.app/) front matter, so `npx @marp-team/marp-cli docs/PRESENTATION.md -o slides.html`
 (or the Marp VS Code extension) turns it into an actual slide deck.
@@ -58,10 +70,26 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-A dependency note for this machine: the system/conda Python had an old
-`anyio` (3.7.1) that's incompatible with the `mcp` SDK's newer streaming
-API. Installing into a project-local virtualenv (above) avoids upgrading
-`anyio` globally and touching unrelated projects.
+`requirements.txt` is intentionally tiny (`httpx`, `beautifulsoup4`, `lxml`)
+-- there's no MCP SDK to install. A project-local virtualenv is still good
+practice so these don't leak into other projects on the same machine.
+
+For a stricter install (MCP04, Software Supply Chain) that also verifies
+every downloaded package matches the exact bytes it was resolved against,
+use the generated `requirements-lock.txt` instead, which pins every
+dependency (direct and transitive) to a specific version *and* hash:
+
+```sh
+pip install --require-hashes -r requirements-lock.txt
+# or, with uv:
+uv pip install --require-hashes -r requirements-lock.txt
+```
+
+`pip`/`uv` will refuse to install anything whose downloaded hash doesn't
+match the lock file -- exactly the property that stops a compromised or
+typosquatted release of a dependency you didn't pin tightly enough from
+being installed silently. Regenerate it after changing `requirements.txt`
+with `uv pip compile requirements.txt -o requirements-lock.txt --generate-hashes`.
 
 ## Running the demo
 
@@ -83,34 +111,34 @@ happened and why. Run twice back to back and check `audit.jsonl` (created
 in this directory) afterward -- only the secure server's calls show up
 there (MCP08).
 
-## Exploring interactively with the MCP Inspector
+## Exploring interactively
 
-The reference client for poking at any MCP server by hand:
+Because this is a deliberately minimal, learning-focused subset of the
+protocol (no resources/prompts, a simplified HTTP transport instead of
+real SSE), the official [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector)
+isn't guaranteed to work against it -- it's built to validate full spec
+conformance, which isn't this project's goal. To poke at a server by hand
+instead, use a couple of lines of Python against `client/mcp_client.py`:
 
 ```sh
-npx @modelcontextprotocol/inspector .venv/Scripts/python.exe server/secure_server.py
-npx @modelcontextprotocol/inspector .venv/Scripts/python.exe server/vulnerable_server.py
+.venv/Scripts/python.exe -c "
+import sys; sys.path.insert(0, 'client')
+from mcp_client import StdioSession
+s = StdioSession([sys.executable, 'server/evil_server.py'])
+s.initialize()
+for t in s.list_tools():
+    print(t.name, '=>', t.description)
+s.close()
+"
 ```
 
-This lists each server's tools (including the exact description text an
-LLM would see), and lets you call them with arbitrary arguments -- useful
-for showing the team the poisoned tool description in `evil_server.py`
-without needing to read the source.
+This is exactly how `scenarios/02_tool_poisoning_and_shadow_servers.py`
+shows the team the poisoned tool description in `evil_server.py` --
+worth running live, since seeing the raw description text is the point.
 
-## Using it with Claude Desktop (stdio)
-
-Add to `claude_desktop_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "fetch-summarize-secure": {
-      "command": "C:\\path\\to\\mcp-from-scratch\\.venv\\Scripts\\python.exe",
-      "args": ["C:\\path\\to\\mcp-from-scratch\\server\\secure_server.py"]
-    }
-  }
-}
-```
+If you do want to validate against a *spec-conformant* server for
+comparison, point the Inspector at any official SDK-based server instead;
+this repo deliberately doesn't depend on that SDK.
 
 ## What's intentionally NOT here
 

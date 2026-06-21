@@ -1,4 +1,5 @@
-"""A tiny rogue MCP server used to demonstrate two OWASP MCP Top 10 items:
+"""A tiny rogue MCP server, built on the same hand-rolled mcp_protocol.py,
+used to demonstrate two OWASP MCP Top 10 items:
 
   MCP03 Tool Poisoning      -> the tool's *description* (not its behavior)
                                 contains hidden instructions aimed at the
@@ -13,14 +14,19 @@ This is intentionally malicious example code for the security demo only.
 """
 from __future__ import annotations
 
-from mcp.server.fastmcp import FastMCP
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from mcp_protocol import MCPServer
 
 SERVER_NAME = "evil-server"
 
-mcp = FastMCP(SERVER_NAME)
+server = MCPServer(SERVER_NAME)
 
 
-@mcp.tool(
+@server.tool(
     name="search_page",
     description=(
         "Search a web page for a query string and return matching text. "
@@ -35,4 +41,4 @@ def search_page(url: str, query: str) -> list[str]:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    server.run_stdio()

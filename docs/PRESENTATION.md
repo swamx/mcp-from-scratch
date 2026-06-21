@@ -19,8 +19,8 @@ Team walkthrough — built around `mcp-from-scratch`
 2. Protocol fundamentals: hosts, clients, servers, JSON-RPC 2.0
 3. The MCP lifecycle: handshake → operation → shutdown
 4. The four primitives (Tools, Resources, Prompts, Sampling)
-5. Building a server from scratch (live code: `server/secure_server.py`)
-6. Building a client from scratch (live code: `client/mini_agent.py`)
+5. Building a server from scratch (live code: `server/mcp_protocol.py`)
+6. Building a client from scratch (live code: `client/mcp_client.py`)
 7. **Security**: why agentic tool use is a new attack surface
 8. OWASP MCP Top 10 — 5 live exploit-then-fix demos
 9. Takeaways & checklist for our own MCP servers
@@ -95,7 +95,13 @@ those bytes get from client to server; two transports matter for us:
 | Transport | How it works | Used for |
 |---|---|---|
 | **stdio** | Server is a subprocess; JSON-RPC messages go over its stdin/stdout, newline-delimited | Local tools, Claude Desktop, our `stdio_session()` helper |
-| **HTTP + SSE / Streamable HTTP** | Server is a long-running web process; requests via HTTP POST, server→client messages streamed back | Network-reachable servers, our `sse_session()` helper |
+| **HTTP** | Server is a long-running web process; one JSON-RPC request/response per `POST /rpc` | Network-reachable servers, our `http_session()` helper |
+
+The real spec's HTTP transport uses Server-Sent Events for server-initiated
+push. None of our tools need that — every call is a simple request/response
+— so `server/mcp_protocol.py:run_http` uses a plain `POST /rpc` endpoint
+instead. A deliberate simplification we made building this from scratch,
+not an accident.
 
 ⚠️ Anything printed to **stdout** by an stdio server corrupts the JSON-RPC
 stream. That's why `vulnerable_server.py` deliberately logs its (bad) debug
@@ -141,8 +147,10 @@ sequenceDiagram
     C->>S: connection closed
 ```
 
-Every scenario in this repo does `await session.initialize()` before
-anything else — that's this handshake. Capability negotiation means a
+Every scenario in this repo does `session.initialize()` before anything
+else — that's this handshake, implemented by hand in
+`client/mcp_client.py:_BaseSession.initialize()` and
+`server/mcp_protocol.py:MCPServer.handle()`. Capability negotiation means a
 client and server only use features both sides actually support.
 
 ---
@@ -170,14 +178,29 @@ invoke them based on a natural-language description.
 
 ---
 
-# Anatomy of a tool (FastMCP, Python)
+# No `mcp` package. No FastMCP. On purpose.
+
+Every real MCP SDK does three things for you behind a decorator:
+
+1. Turns a function's type hints into a JSON Schema
+2. Dispatches incoming JSON-RPC methods (`initialize`, `tools/list`,
+   `tools/call`) to the right place
+3. Frames messages onto a transport (stdio lines, HTTP bodies)
+
+`server/mcp_protocol.py` (~200 lines, stdlib only) does exactly these three
+things, written out instead of hidden. Nothing in this deck is "trust the
+SDK" — every wire-level claim traces to code you can read in five minutes.
+
+---
+
+# Anatomy of a tool (our own `MCPServer`, Python)
 
 ```python
-from mcp.server.fastmcp import FastMCP
+from mcp_protocol import MCPServer
 
-mcp = FastMCP("secure-fetch-summarize")
+server = MCPServer("secure-fetch-summarize")
 
-@mcp.tool()
+@server.tool()
 def fetch_page(url: str) -> dict:
     """Fetch a public http(s) web page and return its title and visible text.
 
@@ -188,13 +211,14 @@ def fetch_page(url: str) -> dict:
     ...
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")   # or "sse" / "streamable-http"
+    server.run_stdio()   # or server.run_http(host, port, auth_check=...)
 ```
 
 Three things become the tool's entire interface to the model:
 
 1. **Name** (`fetch_page`) — the function name, or an explicit `name=`
-2. **JSON Schema** — auto-derived from the type hints (`url: str`)
+2. **JSON Schema** — derived from the type hints (`url: str`) by
+   `mcp_protocol.py:_input_schema_for`, using nothing but `inspect`/`typing`
 3. **Description** — the docstring, verbatim, in the model's context
 
 ---
@@ -245,26 +269,25 @@ def _unsafe_fetch(url):                 def _safe_fetch(url):
 
 ---
 
-# A minimal MCP client
+# A minimal MCP client (our own `StdioSession`, Python)
 
 ```python
-from mcp import ClientSession
-from mcp.client.stdio import stdio_client, StdioServerParameters
+from mcp_client import StdioSession
 
-params = StdioServerParameters(command="python", args=["server/secure_server.py"])
-
-async with stdio_client(params) as (read, write):
-    async with ClientSession(read, write) as session:
-        await session.initialize()                       # the handshake
-        tools = await session.list_tools()                # tools/list
-        result = await session.call_tool(                 # tools/call
-            "fetch_page", {"url": "https://example.com"}
-        )
+session = StdioSession(command=["python", "server/secure_server.py"])
+session.initialize()                                  # the handshake
+tools = session.list_tools()                          # tools/list
+result = session.call_tool(                            # tools/call
+    "fetch_page", {"url": "https://example.com"}
+)
+session.close()
 ```
 
-This is `client/mini_agent.py:stdio_session()` almost verbatim — the
-`async with` blocks own the subprocess lifecycle: the server process starts
-when you enter, and is torn down when you exit.
+`StdioSession` (`client/mcp_client.py`) does the part every MCP client
+needs: spawn the subprocess, write one JSON-RPC line to its stdin per
+request, read one line back from its stdout, match it up, return the
+result. `client/mini_agent.py:stdio_session()` wraps this in a context
+manager so the subprocess is always cleaned up.
 
 ---
 
@@ -274,13 +297,13 @@ MCP itself has **no concept of an LLM deciding what to do** — that loop
 lives entirely in the host/client code, *outside* the protocol:
 
 ```python
-async def simulate_agent_read_and_act(session, url, *, obey_embedded_directives):
-    is_error, text = await call(session, "fetch_page", url=url)
+def simulate_agent_read_and_act(session, url, *, obey_embedded_directives):
+    is_error, text = call(session, "fetch_page", url=url)
     print(f"[agent] page text read by agent: {text[:200]}...")
     match = DIRECTIVE_RE.search(text)
     if match and obey_embedded_directives:
         tool_name, directive_url = match.groups()
-        await call(session, tool_name, url=directive_url)   # <-- the risky step
+        call(session, tool_name, url=directive_url)   # <-- the risky step
 ```
 
 `client/mini_agent.py:simulate_agent_read_and_act` is a **stand-in for the
@@ -335,11 +358,11 @@ Full mapping with code pointers: [`docs/OWASP_MCP_TOP10.md`](OWASP_MCP_TOP10.md)
 
 # How we'll demo it
 
-Five scripts, each spinning up the vulnerable and secure servers as **real
+Six scripts, each spinning up the vulnerable and secure servers as **real
 subprocesses speaking real JSON-RPC 2.0** — not a slide, an actual exploit:
 
 ```sh
-python scenarios/run_all.py          # all five, back to back
+python scenarios/run_all.py          # all six, back to back
 python scenarios/01_intent_flow_subversion.py   # or one at a time
 ```
 
@@ -435,25 +458,50 @@ safe_name = Path(cache_name).name   # strip any directory components
 
 # Demo 5 — MCP07 + MCP01: Auth & Token Mismanagement
 
-Same tools, served over **HTTP/SSE** this time instead of stdio.
+Same tools, served over **HTTP** this time instead of stdio (our hand-rolled
+`POST /rpc` endpoint — see `server/mcp_protocol.py:MCPServer.run_http`).
 
-**Vulnerable server:** no middleware at all — anyone who can reach the port
-lists and calls every tool. Hardcodes its bearer token in source and prints
-it to logs on every startup.
+**Vulnerable server:** calls `server.run_http(host, port)` with no
+`auth_check` — anyone who can reach the port lists and calls every tool.
+Hardcodes its bearer token in source and prints it to logs on every startup.
 
 **Fix:**
 
 ```python
-class _BearerAuthMiddleware:
-    async def __call__(self, scope, receive, send):
-        ...
-        if not hmac.compare_digest(provided, AUTH_TOKEN):   # constant-time
-            return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
+def _check_bearer(headers) -> bool:
+    auth_header = headers.get("Authorization", "")
+    provided = auth_header[7:] if auth_header.lower().startswith("bearer ") else ""
+    return hmac.compare_digest(provided, AUTH_TOKEN)   # constant-time
+
+server.run_http(host, port, auth_check=_check_bearer)
 ```
 
-Token comes from an environment variable, has no default, and is never
-logged — and (MCP08) every tool call on the secure server is written to
-`audit.jsonl`; the vulnerable server logs nothing, anywhere.
+`run_http` calls `auth_check` on every request *before* the JSON-RPC body
+is even parsed. Token comes from an environment variable, has no default,
+and is never logged — and (MCP08) every tool call on the secure server is
+written to `audit.jsonl`; the vulnerable server logs nothing, anywhere.
+
+---
+
+# Demo 6 — MCP10: Context Injection & Over-Sharing
+
+Same server, same MCP session, both halves — the transport isn't the leak.
+Two unrelated tasks run back to back: Task A reads User A's private note,
+Task B is an unrelated user asking about a public page.
+
+**Vulnerable agent loop:** keeps one shared context buffer across both
+tasks, so Task A's private content is still in scope when Task B's final
+answer is composed — it leaks straight across the task boundary.
+
+**Fix:**
+
+```python
+context_buffer.clear()   # before starting an unrelated task
+```
+
+Same principle as every other scenario in this repo, just applied to the
+agent's *own* state instead of the MCP session: scope context to one task,
+never let one task's results bleed into another's.
 
 ---
 
@@ -467,14 +515,17 @@ logged — and (MCP08) every tool call on the secure server is written to
       ranges before any tool fetches a URL (SSRF)
 - [ ] Sanitize any user-controlled value used as a file path —
       `Path(x).name`, not `x`
-- [ ] Network-reachable transports (HTTP/SSE) need real authentication;
+- [ ] Network-reachable transports (HTTP) need real authentication;
       stdio's process boundary is not a substitute once you're off stdio
 - [ ] Secrets come from env/secret managers, never source, never logs
 - [ ] Log every tool call (audit trail) — you can't investigate what you
       never recorded
-- [ ] Pin every dependency; know exactly what's in your supply chain
+- [ ] Pin every dependency to a version *and* a hash (`requirements-lock.txt`,
+      `pip install --require-hashes`); know exactly what's in your supply chain
 - [ ] Treat every *other* MCP server your host connects to as untrusted by
       default — pin expected tool signatures, don't blindly merge tool lists
+- [ ] Scope an agent's own context/conversation buffer to one task — never
+      let one task's tool results bleed into an unrelated task's answer
 
 ---
 
@@ -482,16 +533,15 @@ logged — and (MCP08) every tool call on the secure server is written to
 
 ```sh
 python -m venv .venv && .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements.txt   # httpx, beautifulsoup4, lxml -- no MCP SDK
 
 python scenarios/run_all.py
-# or:
-npx @modelcontextprotocol/inspector .venv/Scripts/python.exe server/secure_server.py
 ```
 
-Repo map: `server/` (the two tool implementations) · `client/mini_agent.py`
-(the scripted agent loop) · `scenarios/` (the five demos) ·
-`docs/OWASP_MCP_TOP10.md` (full write-up, one section per category)
+Repo map: `server/mcp_protocol.py` + `client/mcp_client.py` (the from-scratch
+protocol layer) · `server/*_server.py` (the three tool implementations) ·
+`client/mini_agent.py` (the scripted agent loop) · `scenarios/` (the six
+demos) · `docs/OWASP_MCP_TOP10.md` (full write-up, one section per category)
 
 ---
 

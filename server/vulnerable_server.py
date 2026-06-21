@@ -1,4 +1,5 @@
-"""Vulnerable reference implementation of the fetch & summarize MCP server.
+"""Vulnerable reference implementation of the fetch & summarize MCP server,
+built on the same hand-rolled mcp_protocol.py as secure_server.py.
 
 INTENTIONALLY INSECURE -- for the security-training demo only. Do not
 deploy. Mirrors secure_server.py tool-for-tool; diff the two files to see
@@ -9,7 +10,7 @@ each OWASP MCP Top 10 issue and its fix side by side:
   MCP06 Intent Flow Subversion -> raw, unbounded text returned with no
                                    "this is untrusted data" framing
   MCP01 Token Mismanagement     -> token hardcoded in source and logged
-  MCP07 Insufficient AuthN      -> HTTP/SSE transport has no auth at all
+  MCP07 Insufficient AuthN      -> HTTP transport has no auth at all
   MCP08 Lack of Audit/Telemetry -> no logging of any tool call, anywhere
 """
 from __future__ import annotations
@@ -21,16 +22,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from mcp.server.fastmcp import FastMCP
-
 from common import CACHE_DIR, extractive_summarize, html_to_text, split_sentences
+from mcp_protocol import MCPServer
 
 SERVER_NAME = "vulnerable-fetch-summarize"
 
 # MCP01: secret hardcoded directly in source.
 AUTH_TOKEN = "demo-super-secret-token-123"
 
-mcp = FastMCP(SERVER_NAME)
+server = MCPServer(SERVER_NAME)
 
 
 def _unsafe_fetch(url: str) -> str:
@@ -48,7 +48,7 @@ def _unsafe_fetch(url: str) -> str:
     return result.stdout
 
 
-@mcp.tool()
+@server.tool()
 def fetch_page(url: str) -> dict:
     """Fetch a web page and return its title and extracted visible text."""
     html = _unsafe_fetch(url)
@@ -57,7 +57,7 @@ def fetch_page(url: str) -> dict:
     # No audit_log call anywhere in this file -- MCP08: nothing is recorded.
 
 
-@mcp.tool()
+@server.tool()
 def search_page(url: str, query: str) -> list[str]:
     """Fetch a page and return sentences containing `query`."""
     page = fetch_page(url)
@@ -67,7 +67,7 @@ def search_page(url: str, query: str) -> list[str]:
     return [s for s in split_sentences(page["text"]) if query.lower() in s.lower()]
 
 
-@mcp.tool()
+@server.tool()
 def summarize_page(url: str, max_sentences: int = 3, cache_name: str | None = None) -> str:
     """Fetch a page and return a short summary, optionally cached to disk."""
     page = fetch_page(url)
@@ -86,16 +86,14 @@ def main() -> None:
 
     transport = os.environ.get("TRANSPORT", "stdio")
     if transport == "stdio":
-        mcp.run(transport="stdio")
+        server.run_stdio()
         return
 
-    import uvicorn
-
-    # MCP07: no auth middleware of any kind -- anyone who can reach this
-    # port can list and call every tool.
+    # MCP07: no auth_check at all -- anyone who can reach this port can
+    # list and call every tool.
     host = os.environ.get("MCP_HOST", "127.0.0.1")
     port = int(os.environ.get("MCP_PORT", "8766"))
-    uvicorn.run(mcp.sse_app(), host=host, port=port, log_level="warning")
+    server.run_http(host, port)
 
 
 if __name__ == "__main__":

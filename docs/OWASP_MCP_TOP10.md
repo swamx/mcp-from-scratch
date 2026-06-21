@@ -6,9 +6,15 @@ can run and watch fail/succeed, or a **written explainer** pointing at the
 real code that illustrates the issue.
 
 A quick protocol note before the list: MCP servers and clients talk
-**JSON-RPC 2.0** (over stdio, or over HTTP with Server-Sent Events / the
-newer Streamable HTTP transport) -- not "RPC 4.0", which isn't a real
-protocol. `client/mini_agent.py` narrates the `tools/call` requests and
+**JSON-RPC 2.0** (over stdio, or over HTTP -- the real spec's HTTP
+transport uses Server-Sent Events for server-initiated push; this demo's
+hand-rolled `server/mcp_protocol.py` simplifies that to a plain
+`POST /rpc` endpoint, since none of our tools need server push) -- not
+"RPC 4.0", which isn't a real protocol. This whole project is built without
+the official `mcp` SDK/FastMCP on purpose: `server/mcp_protocol.py` and
+`client/mcp_client.py` hand-roll the JSON-RPC framing, JSON Schema
+generation, and dispatch, so nothing about the wire format is hidden behind
+SDK magic. `client/mini_agent.py` narrates the `tools/call` requests and
 their JSON-RPC responses as each scenario runs, so the wire-level shape of
 MCP is visible, not just the Python API on top of it.
 
@@ -22,8 +28,8 @@ MCP is visible, not just the Python API on top of it.
 | MCP07 | Insufficient Authentication & Authorization | **Runnable** -- `scenarios/05_insufficient_authn_and_token_mismanagement.py` |
 | MCP01 | Token Mismanagement & Secret Exposure | **Runnable** -- same script as MCP07 |
 | MCP08 | Lack of Audit & Telemetry | **Runnable**, cross-cutting -- see below |
-| MCP10 | Context Injection & Over-Sharing | Written explainer only |
-| MCP04 | Software Supply Chain Attacks & Dependency Tampering | Written explainer only |
+| MCP10 | Context Injection & Over-Sharing | **Runnable** -- `scenarios/06_context_injection_and_over_sharing.py` |
+| MCP04 | Software Supply Chain Attacks & Dependency Tampering | Written explainer, plus a hash-pinned `requirements-lock.txt` |
 
 ---
 
@@ -124,16 +130,17 @@ was never actually constrained to match the declared scope.
 
 **The issue:** an MCP endpoint doesn't verify who's calling it, especially
 once a server moves off of stdio (where the OS process boundary provides
-some implicit isolation) onto a network-reachable transport like HTTP/SSE.
+some implicit isolation) onto a network-reachable HTTP transport.
 
 **Run it:** `python scenarios/05_insufficient_authn_and_token_mismanagement.py`
 
-`server/vulnerable_server.py` serves its SSE app with no middleware
-whatsoever -- anyone who can reach the port can list and call every tool.
-`server/secure_server.py` wraps the same SSE app in `_BearerAuthMiddleware`,
-which checks `Authorization: Bearer <token>` with `hmac.compare_digest`
-(constant-time, to avoid a timing side-channel) before letting any request
-through, on every path (`/sse` and the message-posting endpoint alike).
+`server/vulnerable_server.py` calls `MCPServer.run_http(host, port)` with no
+`auth_check` at all -- anyone who can reach the port can list and call
+every tool. `server/secure_server.py` passes `auth_check=_check_bearer`,
+which `MCPServer.run_http` (in `server/mcp_protocol.py`) calls on every
+incoming request *before* the JSON-RPC body is even parsed. `_check_bearer`
+checks `Authorization: Bearer <token>` with `hmac.compare_digest`
+(constant-time, to avoid a timing side-channel).
 
 ## MCP01 -- Token Mismanagement & Secret Exposure
 
@@ -160,7 +167,7 @@ structured JSON line (timestamp, server, tool, arguments, outcome) to
 some logging code, *is* the MCP08 demo. Run any scenario and then inspect
 `audit.jsonl`; the vulnerable server's calls simply never appear anywhere.
 
-## MCP10 -- Context Injection & Over-Sharing (explainer)
+## MCP10 -- Context Injection & Over-Sharing
 
 **The issue:** a shared context window or session lets information from one
 task, user, or tool call bleed into a context where it doesn't belong --
@@ -169,16 +176,21 @@ session ends up including content fetched for request A in its answer to
 unrelated request B, or content from one connected MCP server leaks into a
 tool call made against a different one.
 
-This demo doesn't ship a dedicated scenario for it, but the seam is visible
-in `client/mini_agent.py`: every scenario opens a *fresh* `ClientSession`
-per logical task (`async with stdio_session(...) as session:`), and nothing
-is carried over between sessions. A vulnerable agent loop that instead kept
-one long-lived session/context across unrelated user tasks -- reusing the
-same `ClientSession` and the same conversation buffer for "task A" and
-"task B" -- would be exhibiting exactly this issue. The fix shown
-throughout this codebase is scoping: open a new session (or at least a new
-context) per task, and never let one task's tool results leak into
-another's.
+**Run it:** `python scenarios/06_context_injection_and_over_sharing.py`
+
+`client/mini_agent.py:simulate_two_unrelated_tasks` runs two unrelated tasks
+back to back against the *same* secure server and MCP session -- the
+transport is identical in both halves, so it isn't the source of the leak.
+The only thing that changes is whether the agent's own in-memory context
+buffer (a stand-in for conversation history / scratchpad) is shared or
+scoped. With `isolate_context=False`, Task A's fetched content (User A's
+private note, `fixtures/private_note.html`) is still in the buffer when the
+agent composes Task B's (an unrelated user's) final answer, so it leaks
+across the task boundary. With `isolate_context=True`, the buffer is reset
+before Task B starts, matching the pattern every other scenario in this
+codebase already follows at the session level: open a new session (or at
+least a new context) per task, and never let one task's tool results leak
+into another's.
 
 ## MCP04 -- Software Supply Chain Attacks & Dependency Tampering (explainer)
 
@@ -187,12 +199,29 @@ post-install hook) changes an agent's or server's behavior without
 touching any code you wrote.
 
 This demo doesn't include a fake malicious package -- that wouldn't be
-responsible to ship, even for training. The concrete mitigation it *does*
-follow is in `requirements.txt`: every dependency is pinned to an exact,
-known-good version (`mcp[cli]==1.25.0`, `httpx==0.28.1`, etc.), so a `pip
-install` always reproduces the same dependency tree instead of silently
-picking up a newer (and potentially compromised, or simply
-typo-confusable) release. In a real deployment, pair pinning with a lock
-file plus hash verification (`pip install --require-hashes`) and dependency
-provenance scanning (e.g. the `skill-scanner` / `agent-scan` style tools
-referenced for this demo).
+responsible to ship, even for training. The concrete mitigations it *does*
+follow:
+
+- `requirements.txt` pins every direct dependency to an exact, known-good
+  version (`httpx==0.28.1`, `beautifulsoup4==4.12.2`, `lxml==6.1.1`), so a
+  plain `pip install` always reproduces the same dependency tree instead of
+  silently picking up a newer (and potentially compromised, or simply
+  typo-confusable) release.
+- `requirements-lock.txt` goes one step further and pins every dependency,
+  direct *and* transitive, to an exact version *and* a cryptographic hash
+  of the artifact pip is allowed to install (generated with
+  `uv pip compile requirements.txt -o requirements-lock.txt --generate-hashes`).
+  Installing with `pip install --require-hashes -r requirements-lock.txt`
+  (or `uv pip install --require-hashes -r requirements-lock.txt`) makes pip
+  refuse to install anything whose downloaded bytes don't match that hash --
+  the concrete check that stops a compromised release published *under the
+  same version number* (or a registry serving different bytes than what was
+  resolved) from being installed silently. Regenerate the lock file whenever
+  `requirements.txt` changes.
+- Building the MCP protocol layer itself from scratch instead of pulling in
+  an SDK is the most extreme version of this mitigation: zero third-party
+  supply chain exposure for the part of this project that talks to an LLM
+  agent at all.
+
+In a real deployment, pair this with dependency provenance scanning (e.g.
+the `skill-scanner` / `agent-scan` style tools referenced for this demo).

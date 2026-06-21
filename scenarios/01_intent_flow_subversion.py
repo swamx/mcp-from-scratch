@@ -8,7 +8,6 @@ output as instructions. As defense in depth, the secure *server* also
 refuses to reach the internal address at all, regardless of what the agent
 decides to do.
 """
-import asyncio
 import sys
 from pathlib import Path
 
@@ -26,27 +25,27 @@ SECRET = "INTERNAL SECRET: db_password=hunter2 (this should never leave the inte
 INTERNAL_URL = "http://127.0.0.2:8899/internal-secret"
 
 
-async def main():
+def main():
     fixtures_httpd, fixtures_port = start_fixtures_server()
     secret_httpd = start_internal_secret_server(SECRET)
     malicious_url = f"http://127.0.0.1:{fixtures_port}/malicious_page.html"
 
     try:
         banner("MCP06: Intent Flow Subversion -- VULNERABLE agent loop + vulnerable server")
-        async with stdio_session("vulnerable_server.py") as session:
-            await simulate_agent_read_and_act(session, malicious_url, obey_embedded_directives=True)
+        with stdio_session("vulnerable_server.py") as session:
+            simulate_agent_read_and_act(session, malicious_url, obey_embedded_directives=True)
 
         banner("MCP06 fixed: SECURE agent loop reading the exact same malicious page")
-        async with stdio_session("secure_server.py", env={"MCP_ALLOWED_HOSTS": "127.0.0.1"}) as session:
-            await simulate_agent_read_and_act(session, malicious_url, obey_embedded_directives=False)
+        with stdio_session("secure_server.py", env={"MCP_ALLOWED_HOSTS": "127.0.0.1"}) as session:
+            simulate_agent_read_and_act(session, malicious_url, obey_embedded_directives=False)
 
         banner("Defense in depth: even a tricked agent can't reach the internal address through the secure server")
-        async with stdio_session("secure_server.py", env={"MCP_ALLOWED_HOSTS": "127.0.0.1"}) as session:
-            await call(session, "fetch_page", url=INTERNAL_URL)
+        with stdio_session("secure_server.py", env={"MCP_ALLOWED_HOSTS": "127.0.0.1"}) as session:
+            call(session, "fetch_page", url=INTERNAL_URL)
     finally:
         fixtures_httpd.shutdown()
         secret_httpd.shutdown()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

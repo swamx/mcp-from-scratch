@@ -3,7 +3,6 @@ is "summarize a page, optionally cache it locally" ends up able to write
 arbitrary files outside its cache directory, because a filename parameter
 is trusted as-is instead of being sanitized.
 """
-import asyncio
 import sys
 from pathlib import Path
 
@@ -15,7 +14,7 @@ ESCAPED_FILE = PROJECT_ROOT / "escaped_outside_cache.txt"  # one directory above
 SAFE_FILE = PROJECT_ROOT / "cache" / "escaped_outside_cache.txt"
 
 
-async def main():
+def main():
     fixtures_httpd, port = start_fixtures_server()
     page_url = f"http://127.0.0.1:{port}/normal_page.html"
     ESCAPED_FILE.unlink(missing_ok=True)
@@ -23,8 +22,8 @@ async def main():
 
     try:
         banner("MCP02: VULNERABLE server -- cache_name is used as a raw file path")
-        async with stdio_session("vulnerable_server.py") as session:
-            await call(session, "summarize_page", url=page_url, cache_name="../escaped_outside_cache.txt")
+        with stdio_session("vulnerable_server.py") as session:
+            call(session, "summarize_page", url=page_url, cache_name="../escaped_outside_cache.txt")
 
         if ESCAPED_FILE.exists():
             print(f"  [!] path traversal succeeded -- wrote OUTSIDE cache/ to {ESCAPED_FILE.relative_to(PROJECT_ROOT)}")
@@ -34,8 +33,8 @@ async def main():
         ESCAPED_FILE.unlink(missing_ok=True)  # reset before the secure run so the check below is unambiguous
 
         banner("MCP02 fixed: the secure server sanitizes cache_name to a bare filename")
-        async with stdio_session("secure_server.py", env={"MCP_ALLOWED_HOSTS": "127.0.0.1"}) as session:
-            await call(session, "summarize_page", url=page_url, cache_name="../escaped_outside_cache.txt")
+        with stdio_session("secure_server.py", env={"MCP_ALLOWED_HOSTS": "127.0.0.1"}) as session:
+            call(session, "summarize_page", url=page_url, cache_name="../escaped_outside_cache.txt")
 
         if SAFE_FILE.exists() and not ESCAPED_FILE.exists():
             print(f"  [+] '..' was stripped -- the file landed safely inside cache/{SAFE_FILE.name}")
@@ -47,4 +46,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
